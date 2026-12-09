@@ -569,8 +569,10 @@ fn parse_source(source: &str) -> SemanticNode {
         child_index += 1;
     }
 
-    let end_line = source.lines().count().max(1) as u32;
-    SemanticNodeBuilder::new("0", "source_file", "source_file", 1, 0, end_line, 0, "")
+    // 0-based rows and byte columns, like every child: the root spans the whole source.
+    let end_line = source.matches('\n').count() as u32;
+    let end_col = source.rsplit('\n').next().map_or(0, str::len) as u32;
+    SemanticNodeBuilder::new("0", "source_file", "source_file", 0, 0, end_line, end_col, "")
         .children(children)
         .build()
 }
@@ -628,6 +630,32 @@ export!(KotlinParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        KotlinParser::process(source.to_string(), "kotlin".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        KotlinParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("example.kt", "", "kotlin"),
+            ("example.kts", "", "kotlin"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "kotlin",
+        language_ids: ["kotlin"],
+        samples: [
+            &KotlinParser::example("kotlin".to_string()).old,
+            &KotlinParser::example("kotlin".to_string()).new,
+        ],
+        exported_grammar_id: KotlinParser::grammar_id,
+        exported_language_ids: KotlinParser::language_ids,
+    }
     use crate::exports::intentdiff::plugin::parser::Guest;
     use intentumdiff_plugin_sdk::testing as t;
 
