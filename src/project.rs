@@ -153,7 +153,7 @@ impl Projection<'_> {
     }
 
     fn child<'t>(&self, node: Node<'t>, kind: &str) -> Option<Node<'t>> {
-        self.children(node).into_iter().find(|c| c.kind() == kind)
+        self.syntax.child(node, kind)
     }
 
     fn has_token(&self, node: Node<'_>, token: &str) -> bool {
@@ -162,12 +162,13 @@ impl Projection<'_> {
 
     /// Whether an unnamed token says no more than the node it is in.
     fn is_implied(&self, token: Node<'_>) -> bool {
-        let parent = token.parent().map_or("", |parent| parent.kind());
+        // Lazy: finding a parent walks down from the root.
+        let parent = || token.parent().map_or("", |parent| parent.kind());
         match token.kind() {
-            "in" => parent == "for_statement",
-            "else" => parent == "if_expression",
-            "val" => parent == "when_subject",
-            "fun" => parent != "class_declaration",
+            "in" => parent() == "for_statement",
+            "else" => parent() == "if_expression",
+            "val" => parent() == "when_subject",
+            "fun" => parent() != "class_declaration",
             kind => IMPLIED.contains(&kind),
         }
     }
