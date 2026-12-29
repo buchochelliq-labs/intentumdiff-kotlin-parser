@@ -1,0 +1,143 @@
+//! Turning a tree-sitter tree into [`CstNode`]s, the parts that hold for any language. Nothing in
+//! here names a node kind of one grammar.
+
+use intentumdiff_plugin_sdk::cst::CstNode;
+use tree_sitter::Node;
+
+/// Deepest node that keeps its children. What is below is one leaf that holds its tokens, because
+/// the host reads 128 levels of JSON and a node takes two of them.
+pub const MAX_NODE_DEPTH: usize = 60;
+
+/// What a grammar calls the things that need care in every language.
+pub struct Syntax<'a> {
+    pub source: &'a str,
+    /// Comments.
+    pub trivia: &'a [&'a str],
+    /// Nodes in which every character counts, such as strings.
+    pub atoms: &'a [&'a str],
+}
+
+impl Syntax<'_> {
+    pub fn text(&self, node: Node<'_>) -> &str {
+        self.source.get(node.byte_range()).unwrap_or("")
+    }
+
+    pub fn is_trivia(&self, node: Node<'_>) -> bool {
+        self.trivia.contains(&node.kind())
+    }
+
+    /// All children but comments, named or not.
+    pub fn children<'t>(&self, node: Node<'t>) -> Vec<Node<'t>> {
+        let mut cursor = node.walk();
+        node.children(&mut cursor)
+            .filter(|child| !self.is_trivia(*child))
+            .collect()
+    }
+
+    /// The tokens under `node`, comments and layout left out. Text that the grammar gives no node
+    /// is a token too. Not recursive: it is what is used where a tree is too deep to walk.
+    pub fn tokens(&self, node: Node<'_>) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut push = |text: &str| {
+            let text = text.trim();
+            if !text.is_empty() {
+                found.push(text.to_string());
+            }
+        };
+        let mut at = node.start_byte();
+        let mut cursor = node.walk();
+        loop {
+            let here = cursor.node();
+            let whole = here.child_count() == 0 || self.atoms.contains(&here.kind());
+            if whole || self.is_trivia(here) {
+                push(self.source.get(at..here.start_byte()).unwrap_or(""));
+                if !self.is_trivia(here) {
+                    push(self.text(here));
+                }
+                at = at.max(here.end_byte());
+            } else if cursor.goto_first_child() {
+                continue;
+            }
+            loop {
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    push(self.source.get(at..node.end_byte()).unwrap_or(""));
+                    return found;
+                }
+            }
+        }
+    }
+
+    /// The tokens of `node` as one line, spaced alike however the source is laid out.
+    pub fn compact(&self, node: Node<'_>) -> String {
+        let mut out = String::new();
+        for token in self.tokens(node) {
+            append(&mut out, &token);
+        }
+        out
+    }
+
+    /// Where the grammar first failed to read the source, in words that quote nothing from it.
+    pub fn error(&self, language: &str, root: Node<'_>) -> Option<String> {
+        if !root.has_error() {
+            return None;
+        }
+        let mut node = root;
+        while !node.is_error() && !node.is_missing() {
+            let mut cursor = node.walk();
+            let Some(next) = node
+                .children(&mut cursor)
+                .find(|child| child.has_error() || child.is_missing())
+            else {
+                break;
+            };
+            node = next;
+        }
+        let at = node.start_position();
+        Some(format!(
+            "{language} syntax not understood at line {}, column {}",
+            at.row + 1,
+            at.column + 1
+        ))
+    }
+}
+
+/// Write `token` after `out`, with a space only where the reader or the language needs one.
+pub fn append(out: &mut String, token: &str) {
+    let is_name = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    let two_names = is_name(out.chars().next_back()) && is_name(token.chars().next());
+    let spaced = |text: &str| matches!(text, "->" | "&" | "=");
+    let after = out.ends_with([',', ':']) && !out.ends_with("::")
+        || ["->", " &", " ="].iter().any(|end| out.ends_with(end));
+    if !out.is_empty() && (two_names || after || spaced(token)) {
+        out.push(' ');
+    }
+    out.push_str(token);
+}
+
+/// A node from the start of `from` to the end of `to`. The `text` of every node is its label.
+pub fn over(kind: &str, label: impl Into<String>, from: Node<'_>, to: Node<'_>) -> CstNode {
+    CstNode {
+        node_type: kind.to_string(),
+        named: true,
+        text: Some(label.into()),
+        start_line: from.start_position().row as u32,
+        start_col: from.start_position().column as u32,
+        end_line: to.end_position().row as u32,
+        end_col: to.end_position().column as u32,
+        children: Vec::new(),
+    }
+}
+
+pub fn leaf(kind: &str, label: impl Into<String>, node: Node<'_>) -> CstNode {
+    over(kind, label, node, node)
+}
+
+/// Let `outer` reach as far as `inner`.
+pub fn extend(outer: &mut CstNode, inner: Node<'_>) {
+    let end = inner.end_position();
+    outer.end_line = end.row as u32;
+    outer.end_col = end.column as u32;
+}

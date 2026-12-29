@@ -1,10 +1,14 @@
 //! Kotlin parser plugin, full-parse mode.
 //!
-//! This parser intentionally avoids a host tree-sitter dependency.  It emits a
-//! compact semantic tree for common Kotlin declarations so the advertised
-//! playground example can be parsed in a default install.
+//! The grammar is fwcd/tree-sitter-kotlin, vendored under `patches/`. `project` turns its tree
+//! into the names and the shape that the engine knows.
 
-use intentumdiff_plugin_sdk::tree::{SemanticNode, SemanticNodeBuilder};
+use intentumdiff_plugin_sdk::{
+    cst::CstNode, hash::HashOptions, ts_convert::convert_semantic_classed_with,
+};
+
+mod project;
+mod syntax;
 
 wit_bindgen::generate!({
     path: "wit/plugin.wit",
@@ -40,548 +44,59 @@ fn language_info_for(ids: Vec<String>) -> Vec<LanguageInfoRecord> {
 
 struct KotlinParser;
 
-#[derive(Debug, Clone)]
-struct SourceLine {
-    number: u32,
-    text: String,
-    trimmed: String,
-    /// `text` with comments and literals blanked: only structural code, at
-    /// the same byte offsets.  Used for brace matching.
-    code: String,
+fn error_envelope(message: &str) -> String {
+    serde_json::json!({ "error": message }).to_string()
 }
 
-/// Lexical class of a source byte.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ByteClass {
-    /// Executable code outside any literal.
-    Code,
-    /// Part of a comment (`// ...`, nested `/* ... */`, KDoc).
-    Comment,
-    /// Part of a string or character literal, including its delimiters and
-    /// any `${...}` template expression nested in it.
-    Literal,
-}
-
-/// One open lexical context on the scanner stack.
-#[derive(Debug, Clone, Copy)]
-enum Frame {
-    /// `"..."`: escapes and templates.
-    Str,
-    /// `"""..."""`: templates, no escapes, may span lines.
-    RawStr,
-    /// `${...}` inside a string; `depth` counts unmatched `{` in the expression.
-    Template { depth: usize },
-}
-
-/// Classify every byte of `source`.  The scanner keeps a stack of
-/// string/template contexts so a string literal nested in a template
-/// expression (`"a ${m["k"]} b"`), braces inside the expression
-/// (`"${xs.map { "}" }}"`), raw strings with templates and escapes (`\"`,
-/// `\$`) are all tracked; comment delimiters are recognised only in code
-/// (top level or inside a template expression).
-fn classify(source: &str) -> Vec<ByteClass> {
-    let bytes = source.as_bytes();
-    let mut class = vec![ByteClass::Code; bytes.len()];
-    let mut stack: Vec<Frame> = Vec::new();
-    let mut i = 0usize;
-    let mark = |class: &mut [ByteClass], from: usize, to: usize, c: ByteClass| {
-        for slot in &mut class[from..to.min(bytes.len())] {
-            *slot = c;
-        }
-    };
-    while i < bytes.len() {
-        let b = bytes[i];
-        match stack.last().copied() {
-            None | Some(Frame::Template { .. }) => {
-                let here = if stack.is_empty() {
-                    ByteClass::Code
-                } else {
-                    ByteClass::Literal
-                };
-                if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-                    let from = i;
-                    while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                        i += 1;
-                    }
-                    mark(&mut class, from, i, ByteClass::Comment);
-                } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    let from = i;
-                    let mut depth = 0usize;
-                    while i < bytes.len() {
-                        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                            depth += 1;
-                            i += 2;
-                        } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                            depth -= 1;
-                            i += 2;
-                            if depth == 0 {
-                                break;
-                            }
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    mark(&mut class, from, i, ByteClass::Comment);
-                } else if bytes[i..].starts_with(b"\"\"\"") {
-                    stack.push(Frame::RawStr);
-                    mark(&mut class, i, i + 3, ByteClass::Literal);
-                    i += 3;
-                } else if b == b'"' {
-                    stack.push(Frame::Str);
-                    class[i] = ByteClass::Literal;
-                    i += 1;
-                } else if b == b'\'' {
-                    // Character literal: `'x'`, `'\''`, `'A'`, `'"'`.
-                    let from = i;
-                    i += 1;
-                    while i < bytes.len() && bytes[i] != b'\n' {
-                        let c = bytes[i];
-                        i += 1;
-                        if c == b'\\' && i < bytes.len() && bytes[i] != b'\n' {
-                            i += 1;
-                        } else if c == b'\'' {
-                            break;
-                        }
-                    }
-                    mark(&mut class, from, i, ByteClass::Literal);
-                } else {
-                    class[i] = here;
-                    if let Some(Frame::Template { depth }) = stack.last_mut() {
-                        if b == b'{' {
-                            *depth += 1;
-                        } else if b == b'}' {
-                            if *depth == 0 {
-                                stack.pop();
-                            } else {
-                                *depth -= 1;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            Some(Frame::Str) => {
-                if b == b'\n' || b == b'\r' {
-                    // Unterminated single-line string: recover at the line end.
-                    stack.pop();
-                    continue;
-                }
-                class[i] = ByteClass::Literal;
-                if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
-                    let width = utf8_width(bytes[i + 1]);
-                    mark(&mut class, i, i + 1 + width, ByteClass::Literal);
-                    i += 1 + width;
-                } else if b == b'"' {
-                    stack.pop();
-                    i += 1;
-                } else if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    class[i + 1] = ByteClass::Literal;
-                    stack.push(Frame::Template { depth: 0 });
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            Some(Frame::RawStr) => {
-                class[i] = ByteClass::Literal;
-                if bytes[i..].starts_with(b"\"\"\"") {
-                    // Closing delimiter plus any extra trailing quotes belong to the literal.
-                    while i < bytes.len() && bytes[i] == b'"' {
-                        class[i] = ByteClass::Literal;
-                        i += 1;
-                    }
-                    stack.pop();
-                } else if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    class[i + 1] = ByteClass::Literal;
-                    stack.push(Frame::Template { depth: 0 });
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-        }
-    }
-    class
-}
-
-fn utf8_width(lead: u8) -> usize {
-    match lead {
-        0xF0..=0xFF => 4,
-        0xE0..=0xEF => 3,
-        0xC0..=0xDF => 2,
-        _ => 1,
-    }
-}
-
-/// Replace every byte whose class is in `blank` with a space, keeping line
-/// breaks.  Each blanked character becomes as many spaces as its UTF-8 length,
-/// so rows and byte columns are unchanged.
-fn blank_classes(source: &str, class: &[ByteClass], blank: &[ByteClass]) -> String {
-    let out: Vec<u8> = source
-        .bytes()
-        .zip(class)
-        .map(|(b, c)| {
-            if b != b'\n' && b != b'\r' && blank.contains(c) {
-                b' '
-            } else {
-                b
-            }
-        })
-        .collect();
-    // Literals and comments always cover whole UTF-8 sequences, so the result
-    // is valid UTF-8.
-    String::from_utf8(out).unwrap_or_else(|_| source.to_string())
-}
-
-/// Replace every Kotlin comment with spaces so comments never reach semantic
-/// labels.  String and character literals (including nested template strings)
-/// are retained, so `//`, `/*` inside them are kept.
-#[cfg(test)]
-fn mask_comments(source: &str) -> String {
-    blank_classes(source, &classify(source), &[ByteClass::Comment])
-}
-
-fn lines(source: &str) -> Vec<SourceLine> {
-    let class = classify(source);
-    let masked = blank_classes(source, &class, &[ByteClass::Comment]);
-    let code = blank_classes(source, &class, &[ByteClass::Comment, ByteClass::Literal]);
-    masked
-        .lines()
-        .zip(code.lines())
-        .enumerate()
-        .map(|(i, (text, code))| SourceLine {
-            number: i as u32,
-            text: text.to_string(),
-            trimmed: text.trim().to_string(),
-            code: code.to_string(),
-        })
-        .collect()
-}
-
-fn clean_name(raw: &str) -> String {
-    raw.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
-        .to_string()
-}
-
-fn word_after_keyword(line: &str, keyword: &str) -> String {
-    let rest = line.trim_start_matches(keyword).trim();
-    clean_name(
-        rest.split(|c: char| c == '(' || c == ':' || c == '<' || c.is_whitespace())
-            .next()
-            .unwrap_or(""),
-    )
-}
-
-fn function_name(line: &str) -> String {
-    let rest = line.trim_start_matches("fun").trim();
-    let before_paren = rest.split('(').next().unwrap_or("").trim();
-    let name = before_paren
-        .split_whitespace()
-        .next_back()
-        .unwrap_or(before_paren)
-        .split('.')
-        .next_back()
-        .unwrap_or(before_paren);
-    clean_name(name)
-}
-
-fn property_name(line: &str) -> String {
-    let rest = line
-        .trim_start_matches("val ")
-        .trim_start_matches("var ")
-        .trim();
-    clean_name(
-        rest.split(|c: char| c == ':' || c == '=' || c.is_whitespace())
-            .next()
-            .unwrap_or(""),
-    )
-}
-
-fn brace_delta(code: &str) -> i32 {
-    brace_scan(code, 0).0
-}
-
-/// Scan the structural `code` view of a line (literals and comments already
-/// blanked) starting at brace depth `depth`.  Returns the net brace delta and
-/// the byte offset of the first `}` that brings the running depth to zero or
-/// below, if any.
-fn brace_scan(code: &str, depth: i32) -> (i32, Option<usize>) {
-    let mut delta = 0;
-    let mut close = None;
-    for (idx, b) in code.bytes().enumerate() {
-        match b {
-            b'{' => delta += 1,
-            b'}' => {
-                delta -= 1;
-                if close.is_none() && depth + delta <= 0 {
-                    close = Some(idx);
-                }
-            }
-            _ => {}
-        }
-    }
-    (delta, close)
-}
-
-/// True when the structural content of `code` is only closing braces, e.g.
-/// `}` or `} }`: block structure, not a statement.
-fn only_closing_braces(code: &str) -> bool {
-    let t = code.trim();
-    !t.is_empty() && t.bytes().all(|b| b == b'}' || b.is_ascii_whitespace())
-}
-
-fn block_end(lines: &[SourceLine], start: usize) -> usize {
-    let mut depth = brace_delta(&lines[start].code);
-    if depth <= 0 {
-        return start;
-    }
-    let mut end = start;
-    while end + 1 < lines.len() {
-        end += 1;
-        depth += brace_delta(&lines[end].code);
-        if depth <= 0 {
-            break;
-        }
-    }
-    end
-}
-
-fn leaf(id: &str, node_type: &str, label: &str, line: &SourceLine) -> SemanticNode {
-    SemanticNodeBuilder::new(
-        id,
-        node_type,
-        label,
-        line.number,
-        0,
-        line.number,
-        line.text.len() as u32,
-        "",
-    )
-    .build()
-}
-
-fn statement_type(trimmed: &str) -> &'static str {
-    if trimmed.starts_with("return ") {
-        "return_statement"
-    } else if trimmed.contains('=') && !trimmed.starts_with("println") {
-        "assignment"
-    } else if trimmed.contains('(') && trimmed.contains(')') {
-        "call_expression"
-    } else {
-        "expression_statement"
-    }
-}
-
-fn body_children(
-    id: &str,
-    block_lines: &[SourceLine],
-    start: usize,
-    end: usize,
-) -> Vec<SemanticNode> {
-    let mut children = Vec::new();
-    let header = &block_lines[start];
-    children.push(leaf(
-        &format!("{}.0", id),
-        "signature",
-        &header.trimmed,
-        header,
-    ));
-
-    if start == end {
-        if let Some((_, rhs)) = header.trimmed.split_once('=') {
-            let label = rhs.trim();
-            children.push(leaf(
-                &format!("{}.1", id),
-                "expression_statement",
-                label,
-                header,
-            ));
-        }
-        return children;
-    }
-
-    let mut child_index = 1;
-    let mut depth = brace_delta(&header.code);
-    for line in block_lines.iter().take(end).skip(start + 1) {
-        depth += brace_delta(&line.code);
-        if line.trimmed.is_empty() || only_closing_braces(&line.code) {
-            continue;
-        }
-        children.push(leaf(
-            &format!("{}.{}", id, child_index),
-            statement_type(&line.trimmed),
-            &line.trimmed,
-            line,
-        ));
-        child_index += 1;
-    }
-
-    // The closing row can carry body tokens before the closing brace
-    // (`  return 1 }`) and declaration-level tokens after it (`} ; foo()`).
-    // Slice it at the closing brace instead of dropping the whole row.
-    let last = &block_lines[end];
-    // `close` indexes a structural `}` (ASCII, in code), so it is a char
-    // boundary in both views.
-    let (before, after) = match brace_scan(&last.code, depth).1 {
-        Some(close) => ((0, close), (close + 1, last.text.len())),
-        None => ((0, last.text.len()), (last.text.len(), last.text.len())),
-    };
-    for (offset, to) in [before, after] {
-        let segment = &last.text[offset..to];
-        let label = segment.trim();
-        // Skip blank segments and purely structural closing braces
-        // (`  } }`), matching closing braces on their own rows.
-        if label.is_empty() || only_closing_braces(&last.code[offset..to]) {
-            continue;
-        }
-        let lead = segment.len() - segment.trim_start().len();
-        let start_col = (offset + lead) as u32;
-        children.push(
-            SemanticNodeBuilder::new(
-                format!("{}.{}", id, child_index),
-                statement_type(label),
-                label,
-                last.number,
-                start_col,
-                last.number,
-                start_col + label.len() as u32,
-                "",
-            )
-            .build(),
-        );
-        child_index += 1;
-    }
-    children
-}
-
-fn declaration_node(
-    id: &str,
-    node_type: &str,
-    label: &str,
-    source_lines: &[SourceLine],
-    start: usize,
-    end: usize,
-) -> SemanticNode {
-    let children = body_children(id, source_lines, start, end);
-    let first = &source_lines[start];
-    let last = &source_lines[end];
-    SemanticNodeBuilder::new(
-        id,
-        node_type,
-        label,
-        first.number,
-        0,
-        last.number,
-        last.text.len() as u32,
-        "",
-    )
-    .children(children)
-    .build()
-}
-
-fn parse_source(source: &str) -> SemanticNode {
-    let source_lines = lines(source);
-    let mut children = Vec::new();
-    let mut i = 0usize;
-    let mut child_index = 0usize;
-
-    while i < source_lines.len() {
-        let line = &source_lines[i];
-        let trimmed = line.trimmed.as_str();
-        if trimmed.is_empty() {
-            i += 1;
-            continue;
-        }
-
-        let id = format!("0.{}", child_index);
-        if trimmed.starts_with("package ") {
-            children.push(leaf(
-                &id,
-                "package_header",
-                trimmed.trim_start_matches("package ").trim(),
-                line,
-            ));
-            i += 1;
-        } else if trimmed.starts_with("import ") {
-            children.push(leaf(
-                &id,
-                "import_header",
-                trimmed.trim_start_matches("import ").trim(),
-                line,
-            ));
-            i += 1;
-        } else if trimmed.starts_with("class ") {
-            let end = block_end(&source_lines, i);
-            children.push(declaration_node(
-                &id,
-                "class_declaration",
-                &word_after_keyword(trimmed, "class"),
-                &source_lines,
-                i,
-                end,
-            ));
-            i = end + 1;
-        } else if trimmed.starts_with("object ") {
-            let end = block_end(&source_lines, i);
-            children.push(declaration_node(
-                &id,
-                "object_declaration",
-                &word_after_keyword(trimmed, "object"),
-                &source_lines,
-                i,
-                end,
-            ));
-            i = end + 1;
-        } else if trimmed.starts_with("interface ") {
-            let end = block_end(&source_lines, i);
-            children.push(declaration_node(
-                &id,
-                "interface_declaration",
-                &word_after_keyword(trimmed, "interface"),
-                &source_lines,
-                i,
-                end,
-            ));
-            i = end + 1;
-        } else if trimmed.starts_with("fun ") {
-            let end = block_end(&source_lines, i);
-            children.push(declaration_node(
-                &id,
-                "function_declaration",
-                &function_name(trimmed),
-                &source_lines,
-                i,
-                end,
-            ));
-            i = end + 1;
-        } else if trimmed.starts_with("val ") || trimmed.starts_with("var ") {
-            children.push(leaf(
-                &id,
-                "property_declaration",
-                &property_name(trimmed),
-                line,
-            ));
-            i += 1;
-        } else {
-            children.push(leaf(&id, statement_type(trimmed), trimmed, line));
-            i += 1;
-        }
-        child_index += 1;
-    }
-
-    // 0-based rows and byte columns, like every child: the root spans the whole source.
-    let end_line = source.matches('\n').count() as u32;
-    let end_col = source.rsplit('\n').next().map_or(0, str::len) as u32;
-    SemanticNodeBuilder::new("0", "source_file", "source_file", 0, 0, end_line, end_col, "")
-        .children(children)
-        .build()
+fn parse_source(source: &str) -> Result<CstNode, String> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_kotlin::LANGUAGE.into())
+        .map_err(|_| "Failed to load kotlin grammar".to_string())?;
+    let tree = parser
+        .parse(source, None)
+        .ok_or_else(|| "Parse failed".to_string())?;
+    project::project(tree.root_node(), source)
 }
 
 fn process_impl(source: &str) -> String {
-    match serde_json::to_string(&parse_source(source)) {
-        Ok(s) => s,
-        Err(e) => format!(r#"{{"error":"Serialisation error: {}"}}"#, e),
+    let root = match parse_source(source) {
+        Ok(root) => root,
+        Err(error) => return error_envelope(&error),
+    };
+    let mut memo = std::collections::HashMap::new();
+    let tree = convert_semantic_classed_with(
+        &root,
+        "0",
+        None,
+        &mut memo,
+        &|_| false,
+        &|_| true,
+        &is_class_like,
+        &is_method_like,
+        &|node| node.text_or_empty().to_string(),
+        &HashOptions::IDENTITY,
+    );
+    match tree.map(|tree| serde_json::to_string(&tree)) {
+        Some(Ok(json)) => json,
+        Some(Err(error)) => error_envelope(&format!("Serialisation error: {error}")),
+        None => error_envelope("Empty semantic tree"),
     }
+}
+
+/// A member of one of these knows the name of its class.
+fn is_class_like(node_type: &str) -> bool {
+    matches!(
+        node_type,
+        "class_declaration" | "interface_declaration" | "enum_declaration" | "object_declaration"
+    )
+}
+
+fn is_method_like(node_type: &str) -> bool {
+    matches!(
+        node_type,
+        "function_declaration" | "constructor_declaration"
+    )
 }
 
 impl Guest for KotlinParser {
@@ -759,6 +274,15 @@ mod tests {
             .unwrap_or_else(|| panic!("no node labelled {label:?} in {facts:?}"))
     }
 
+    /// Position-free text of a subtree that the engine compares.
+    fn differ(old: &str, new: &str) {
+        assert_ne!(
+            payload(old),
+            payload(new),
+            "{old:?} and {new:?} read the same"
+        );
+    }
+
     // ---- kotlin-parser#4: body statements on the closing-brace row ----
 
     #[test]
@@ -767,50 +291,64 @@ mod tests {
         let new = "fun f(): Int {\n  return 2 }\n";
         let o = facts(old);
         let n = facts(new);
-        assert_eq!(
-            find(&o, "return 1"),
-            &("return_statement".into(), "return 1".into(), 1, 2, 1, 10)
-        );
-        assert_eq!(
-            find(&n, "return 2"),
-            &("return_statement".into(), "return 2".into(), 1, 2, 1, 10)
-        );
+        for (f, value) in [(&o, "1"), (&n, "2")] {
+            assert_eq!(
+                find(f, "return_statement"),
+                &(
+                    "return_statement".into(),
+                    "return_statement".into(),
+                    1,
+                    2,
+                    1,
+                    10
+                )
+            );
+            assert_eq!(
+                find(f, value),
+                &("integer_literal".into(), value.into(), 1, 9, 1, 10)
+            );
+        }
         assert_ne!(payload(old), payload(new));
     }
 
     #[test]
     fn closing_brace_on_own_line_adds_no_extra_node() {
-        let p = payload("fun f(): Int {\n  return 1\n}\n");
-        assert_eq!(
-            p,
-            vec![
-                ("source_file".into(), "source_file".into()),
-                ("function_declaration".into(), "f".into()),
-                ("signature".into(), "fun f(): Int {".into()),
-                ("return_statement".into(), "return 1".into()),
-            ]
-        );
+        let expected: Vec<(String, String)> = [
+            ("source_file", "source_file"),
+            ("function_declaration", "f"),
+            ("identifier", "f"),
+            ("formal_parameters", "formal_parameters"),
+            ("type_identifier", "Int"),
+            ("function_body", "function_body"),
+            ("return_statement", "return_statement"),
+            ("integer_literal", "1"),
+        ]
+        .map(|(ty, label)| (ty.to_string(), label.to_string()))
+        .to_vec();
+        assert_eq!(payload("fun f(): Int {\n  return 1\n}\n"), expected);
+        assert_eq!(payload("fun f(): Int {\n  return 1 }\n"), expected);
     }
 
     #[test]
     fn closing_row_quoted_delimiters_are_retained() {
-        let o = facts("fun f(): String {\n  return \"}\" }\n");
-        assert_eq!(find(&o, "return \"}\"").0, "return_statement");
-        let o = facts("fun f(): String {\n  return \"// x /* y\" }\n");
-        assert_eq!(find(&o, "return \"// x /* y\"").0, "return_statement");
-        assert_ne!(
-            payload("fun f(): String {\n  return \"}\" }\n"),
-            payload("fun f(): String {\n  return \"{\" }\n")
+        for text in ["\"}\"", "\"// x /* y\""] {
+            let f = facts(&format!("fun f(): String {{\n  return {text} }}\n"));
+            assert_eq!(find(&f, text).0, "string_literal");
+        }
+        differ(
+            "fun f(): String {\n  return \"}\" }\n",
+            "fun f(): String {\n  return \"{\" }\n",
         );
     }
 
     #[test]
     fn closing_row_nested_member_and_trailing_tokens_are_retained() {
         let o = facts("class A {\n  fun g() = 1 }\n");
-        assert_eq!(find(&o, "fun g() = 1").0, "assignment");
+        assert_eq!(find(&o, "g").0, "function_declaration");
+        assert_eq!(find(&o, "1").0, "integer_literal");
         let o = facts("fun f() {\n  g() }; h()\n");
-        assert_eq!(find(&o, "g()").0, "call_expression");
-        assert!(o.iter().any(|f| f.1 == "; h()"), "{o:?}");
+        assert_eq!(find(&o, "g").0, "method_invocation");
+        assert_eq!(find(&o, "h").0, "method_invocation");
     }
 
     #[test]
@@ -844,29 +382,24 @@ mod tests {
             "fun f(): Int {\n  // }\n  return 1\n}\n",
             "fun f(): Int {\n  return /* é */ 1\n}\n",
         ] {
-            let got = payload(src);
-            let got: Vec<_> = got
-                .into_iter()
-                .map(|(t, l)| (t, l.split_whitespace().collect::<Vec<_>>().join(" ")))
-                .collect();
-            assert_eq!(got, base, "source: {src:?}");
+            assert_eq!(payload(src), base, "source: {src:?}");
         }
     }
 
     #[test]
-    fn comment_masking_preserves_rows_and_byte_columns() {
+    fn comments_do_not_move_rows_or_byte_columns() {
+        // "é" is two bytes, so `fun` starts at byte column 9.
         let src = "/* é */ fun a() = 1\n";
-        assert_eq!(mask_comments(src).len(), src.len());
         let f = facts(src);
-        let sig = find(&f, "fun a() = 1");
-        assert_eq!((sig.2, sig.4, sig.5), (0, 0, src.trim_end().len() as u64));
+        let a = find(&f, "a");
+        assert_eq!((a.2, a.3, a.4, a.5), (0, 9, 0, src.trim_end().len() as u64));
     }
 
     #[test]
     fn meaningful_edit_next_to_comment_still_changes() {
-        assert_ne!(
-            payload("// c\nfun answer(): Int = 1\n"),
-            payload("// c\nfun answer(): Int = 2\n")
+        differ(
+            "// c\nfun answer(): Int = 1\n",
+            "// c\nfun answer(): Int = 2\n",
         );
     }
 
@@ -874,69 +407,71 @@ mod tests {
     fn comment_markers_inside_strings_are_kept() {
         let f = facts("val url = \"http://x\"\nfun s(): String = \"/* a */\"\n");
         assert!(f.iter().any(|x| x.1 == "\"/* a */\""), "{f:?}");
-        assert_ne!(
-            payload("fun s(): String = \"a // b\"\n"),
-            payload("fun s(): String = \"a // c\"\n")
+        assert!(f.iter().any(|x| x.1 == "\"http://x\""), "{f:?}");
+        differ(
+            "fun s(): String = \"a // b\"\n",
+            "fun s(): String = \"a // c\"\n",
         );
     }
 
     // ---- PR #6 review: nested string literals inside templates ----
 
+    /// `source` with a real comment after it reads the same, and the text in it is not one.
+    fn keeps_all_but_the_last_comment(source: &str, inside: &str) {
+        assert_eq!(payload(source), payload(&format!("{source} // c")));
+        assert!(
+            payload(source)
+                .iter()
+                .any(|(_, label)| label.contains(inside)),
+            "{inside} in {source}"
+        );
+    }
+
     #[test]
     fn nested_string_in_template_keeps_outer_string_open() {
         // `"${"http://a"}"`: the inner quote must not close the outer string,
         // so `//a` is string content, not a line comment.
-        let a = "fun f() = \"${\"http://a\"}\"\n";
-        let b = "fun f() = \"${\"http://b\"}\"\n";
-        assert_eq!(mask_comments(a), a);
-        assert_ne!(payload(a), payload(b));
-        let a = "fun f(m: Map<String, String>) = \"a ${m[\"k\"]} // b\"\n";
-        assert_eq!(mask_comments(a), a);
-        // A real comment after the template string is still trivia.
-        assert_eq!(
-            mask_comments("val s = \"${\"x\"}\" // c\n"),
-            "val s = \"${\"x\"}\"     \n"
+        differ(
+            "fun f() = \"${\"http://a\"}\"\n",
+            "fun f() = \"${\"http://b\"}\"\n",
         );
+        keeps_all_but_the_last_comment(
+            "fun f(m: Map<String, String>) = \"a ${m[\"k\"]} // b\"",
+            "// b",
+        );
+        keeps_all_but_the_last_comment("val s = \"${\"x\"}\"", "\"x\"");
     }
 
     #[test]
     fn nested_braces_and_strings_inside_template() {
-        let a = "val s = \"${listOf(1).map { \"}\" + \"/*\" }.size} // x\"\n";
-        assert_eq!(mask_comments(a), a);
+        keeps_all_but_the_last_comment(
+            "val s = \"${listOf(1).map { \"}\" + \"/*\" }.size} // x\"",
+            "// x",
+        );
         // Deeper nesting: string in template in string in template.
-        let a = "val s = \"${\"${\"//\"}\"}\" // c\n";
-        assert_eq!(mask_comments(a), "val s = \"${\"${\"//\"}\"}\"     \n");
+        keeps_all_but_the_last_comment("val s = \"${\"${\"//\"}\"}\"", "\"//\"");
     }
 
     #[test]
     fn raw_string_templates_and_escapes() {
-        let a = "val s = \"\"\"a ${\"\"\"//x\"\"\"} ${m[\"k\"]} // y\"\"\" // c\n";
-        assert_eq!(
-            mask_comments(a),
-            "val s = \"\"\"a ${\"\"\"//x\"\"\"} ${m[\"k\"]} // y\"\"\"     \n"
+        keeps_all_but_the_last_comment(
+            "val s = \"\"\"a ${\"\"\"//x\"\"\"} ${m[\"k\"]} // y\"\"\"",
+            "// y",
         );
         // Raw strings have no escapes; `\` before the closing quotes is content.
-        assert_eq!(
-            mask_comments("val s = \"\"\"\\\"\"\" // c\n"),
-            "val s = \"\"\"\\\"\"\"     \n"
-        );
+        keeps_all_but_the_last_comment("val s = \"\"\"\\\"\"\"", "\\");
         // Escaped `\$` and `\"` do not open templates / close the string.
-        let a = "val s = \"\\${ \\\" // x\" // c\n";
-        assert_eq!(mask_comments(a), "val s = \"\\${ \\\" // x\"     \n");
+        keeps_all_but_the_last_comment("val s = \"\\${ \\\" // x\"", "// x");
         // Character literals containing quotes.
-        let a = "val c = '\"' // c\nval d = '\\'' // d\n";
-        assert_eq!(mask_comments(a), "val c = '\"'     \nval d = '\\''     \n");
+        keeps_all_but_the_last_comment("val c = '\"'", "'\"'");
+        keeps_all_but_the_last_comment("val d = '\\''", "'\\''");
     }
 
     #[test]
     fn braces_inside_template_strings_do_not_close_blocks() {
         // `"${"}"}"` holds a `}` inside a nested string; the block must not end there.
         let f = facts("fun f(): String {\n  val s = \"${\"}\"}\"\n  return s\n}\nfun g() = 1\n");
-        assert!(
-            f.iter()
-                .any(|x| x.0 == "return_statement" && x.1 == "return s"),
-            "{f:?}"
-        );
+        assert_eq!(find(&f, "return_statement").2, 2, "{f:?}");
         assert_eq!(
             f.iter().filter(|x| x.0 == "function_declaration").count(),
             2,
@@ -958,10 +493,9 @@ mod tests {
 
     #[test]
     fn closing_row_template_with_nested_string_is_retained() {
-        let o = payload("fun f(): String {\n  return \"${\"}\"}\" }\n");
-        let n = payload("fun f(): String {\n  return \"${\"{\"}\" }\n");
-        assert!(o.iter().any(|x| x.1 == "return \"${\"}\"}\""), "{o:?}");
-        assert_ne!(o, n);
+        let old = "fun f(): String {\n  return \"${\"}\"}\" }\n";
+        assert!(payload(old).iter().any(|x| x.1 == "\"${\"}\"}\""));
+        differ(old, "fun f(): String {\n  return \"${\"{\"}\" }\n");
     }
 
     // ---- PR #6 review: structural braces on the closing row ----
@@ -971,23 +505,24 @@ mod tests {
         let split = "class A {\n  fun f() {\n    println(1)\n  }\n}\n";
         let joined = "class A {\n  fun f() {\n    println(1)\n  } }\n";
         assert_eq!(payload(split), payload(joined));
-        assert!(!payload(joined).iter().any(|x| x.1 == "}"));
+        assert!(!payload(joined).iter().any(|x| x.1.contains('}')));
         // A pure closing-brace row inside the body is structural too.
         let split = "class A {\n  fun f() {\n    if (x) {\n      g()\n    }\n  }\n  val y = 1\n}\n";
         let joined = "class A {\n  fun f() {\n    if (x) {\n      g()\n    } }\n  val y = 1\n}\n";
         assert_eq!(payload(split), payload(joined));
         // Closing-row body tokens are still retained alongside joined braces.
         let p = payload("class A {\n  fun f() {\n    g() } }\n");
-        assert!(p.iter().any(|x| x.1 == "g() }"), "{p:?}");
+        assert!(
+            p.contains(&("method_invocation".into(), "g".into())),
+            "{p:?}"
+        );
     }
 
     #[test]
     fn truncated_literals_and_templates_never_panic() {
         let src = "class A {\n  val s = \"a ${m[\"k\"]} \\${ \\\" b\"\n  val r = \"\"\"x ${\"\"\"}\"\"\"} é \"\"\"\n  val c = '\\''\n  fun f() { g(\"${ {\"}\"} }\") } /* /* é */ */ }\n}\n";
         for (end, _) in src.char_indices() {
-            let prefix = &src[..end];
-            assert_eq!(mask_comments(prefix).len(), prefix.len());
-            t::assert_valid_json(&process_impl(prefix), "truncated kotlin");
+            t::assert_valid_json(&process_impl(&src[..end]), "truncated kotlin");
         }
     }
 
@@ -995,5 +530,125 @@ mod tests {
     fn output_is_deterministic() {
         let src = "// c\nclass A {\n  fun g() = 1 }\n";
         assert_eq!(process_impl(src), process_impl(src));
+    }
+
+    // ---- A real grammar ----
+
+    /// Each edit changes one word or operator. The line scanner had no nodes for most of them.
+    #[test]
+    fn a_word_or_operator_that_changes_is_in_a_label() {
+        for (old, new) in [
+            ("val a = 1", "var a = 1"),
+            ("val a: Int = b", "val a: Long = b"),
+            ("val a: Int = b", "val a: Int? = b"),
+            ("val a: List<Int> = b", "val a: List<out Int> = b"),
+            ("fun f(a: Int) {}", "fun f(vararg a: Int) {}"),
+            ("fun f(a: Int = 1) {}", "fun f(a: Int = 2) {}"),
+            ("private fun f() {}", "internal fun f() {}"),
+            ("fun f() { return true }", "fun f() { return false }"),
+            (
+                "fun f() { if (a) { return b } }",
+                "fun f() { if (a) { return@g b } }",
+            ),
+            ("val a = b?.c", "val a = b.c"),
+            ("val a = b!!", "val a = b"),
+            ("val a = b as C", "val a = b as? C"),
+            ("val a = b is C", "val a = b !is C"),
+            ("val a = b in c", "val a = b !in c"),
+            ("val a = b == c", "val a = b === c"),
+            ("val a = b < c", "val a = b <= c"),
+            ("val a = b..c", "val a = b..<c"),
+            ("val a = b to c", "val a = b until c"),
+            ("val a = b ?: c", "val a = b + c"),
+            ("val a = ::b", "val a = ::c"),
+            ("val a = f(b = 1)", "val a = f(c = 1)"),
+            ("val a = f(*b)", "val a = f(b)"),
+            ("val a = \"x $b\"", "val a = \"x $c\""),
+            ("val a = 1L", "val a = 1"),
+            ("fun f() { a += 1 }", "fun f() { a -= 1 }"),
+            ("fun f() { a!!.b = 1 }", "fun f() { a.b = 1 }"),
+            ("fun f() { break }", "fun f() { continue }"),
+            ("interface A", "fun interface A"),
+            ("class A", "interface A"),
+            ("class A : B(), C", "class A : B(), D"),
+            ("class A(val b: Int)", "class A(b: Int)"),
+            ("val a get() = 1", "val a get() = 2"),
+            ("val a by lazy { 1 }", "val a by lazy { 2 }"),
+            ("import a.b", "import a.c"),
+            ("import a.b", "import a.b.*"),
+            ("import a.b", "import a.b as c"),
+            ("@file:A package b", "@file:C package b"),
+            ("fun <T : A> f() {}", "fun <T : B> f() {}"),
+            ("fun <T> f() where T : A {}", "fun <T> f() where T : B {}"),
+        ] {
+            differ(old, new);
+        }
+    }
+
+    /// Kotlin with a declared type, a local and a parameter: the names that the engine looks for.
+    #[test]
+    fn declarations_have_types_and_names() {
+        let p = payload("fun f(a: Int, b: String? = null): List<Int> {\n  val c: Int = a\n}\n");
+        for (ty, label) in [
+            ("formal_parameter", "a"),
+            ("nullable_type", "String?"),
+            ("null_literal", "null"),
+            ("generic_type", "List<Int>"),
+            ("local_variable_declaration", "c"),
+            ("variable_declarator", "c"),
+            ("type_annotation", "Int"),
+        ] {
+            assert!(
+                p.contains(&(ty.into(), label.into())),
+                "{ty} {label}: {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_changes_no_label() {
+        for (old, new) in [
+            (
+                "val a: Map<Int, Int> = f(b, c)",
+                "val a: Map<Int,Int>  =  f(b,\n    c)",
+            ),
+            ("val a = \"${f(b, c)}\"", "val a = \"${f( b,\n    c )}\""),
+            (
+                "fun f() { a.b().c() }",
+                "fun f() {\n    a\n        .b()\n        .c()\n}",
+            ),
+        ] {
+            assert_eq!(payload(old), payload(new), "{old:?} and {new:?}");
+        }
+    }
+
+    /// The error names a place and quotes nothing.
+    #[test]
+    fn a_syntax_error_is_an_error_envelope() {
+        let out = process_impl("fun ok() {}\nfun broken( { secret\n");
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let message = value["error"].as_str().expect("an error envelope");
+        assert!(message.contains("line 2"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
+
+    /// The host reads 128 levels of JSON.
+    #[test]
+    fn a_deep_tree_is_cut_and_keeps_its_tokens() {
+        let nested =
+            |inner: &str| format!("val a = {}{inner}{}\n", "(".repeat(300), ")".repeat(300));
+        let out = process_impl(&nested("b"));
+        let (mut depth, mut deepest) = (0usize, 0usize);
+        for byte in out.bytes() {
+            match byte {
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+            deepest = deepest.max(depth);
+        }
+        assert!(deepest <= 128, "{deepest}");
+        differ(&nested("b"), &nested("c"));
+        assert_eq!(payload(&nested("b")), payload(&nested(" /* x */ b ")));
     }
 }
