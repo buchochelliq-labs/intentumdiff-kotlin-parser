@@ -21,6 +21,16 @@ CI is a thin caller of the reusable `parser-ci.yml` owned by
 parser-CI fixes happen once there, not per parser repo. The `.claude/skills/` copies are
 stamped from the SDK master; edits belong there.
 
+## Grammar
+
+[fwcd/tree-sitter-kotlin](https://github.com/fwcd/tree-sitter-kotlin), vendored in
+`patches/tree-sitter-kotlin` with a note on how to build its WebAssembly archive again. A file with
+syntax that the grammar cannot read gives a tree in which every
+unread place is an `ERROR` node, so the engine knows that it has not seen all of the file.
+
+`src/project.rs` gives the grammar's tree the names that the engine knows. `src/syntax.rs` holds the
+parts that name no Kotlin node.
+
 ## Provenance
 
 Migrated files-only (no history) from the IntentumDiff monorepo
