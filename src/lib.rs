@@ -56,7 +56,7 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| "Parse failed".to_string())?;
-    project::project(tree.root_node(), source)
+    Ok(project::project(tree.root_node(), source))
 }
 
 fn process_impl(source: &str) -> String {
@@ -318,6 +318,7 @@ mod tests {
             ("function_declaration", "f"),
             ("identifier", "f"),
             ("formal_parameters", "formal_parameters"),
+            ("type_annotation", "Int"),
             ("type_identifier", "Int"),
             ("function_body", "function_body"),
             ("return_statement", "return_statement"),
@@ -622,14 +623,49 @@ mod tests {
         }
     }
 
-    /// The error names a place and quotes nothing.
+    /// The engine reviews what is outside of the `ERROR` nodes, and never calls such a file equivalent.
     #[test]
-    fn a_syntax_error_is_an_error_envelope() {
-        let out = process_impl("fun ok() {}\nfun broken( { secret\n");
-        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
-        let message = value["error"].as_str().expect("an error envelope");
-        assert!(message.contains("line 2"), "{message}");
-        assert!(!message.contains("secret"), "{message}");
+    fn what_cannot_be_read_is_an_error_node_beside_the_rest() {
+        fn collect(n: &serde_json::Value, out: &mut Vec<(String, String)>) {
+            let text = |key: &str| n[key].as_str().unwrap_or_default().to_string();
+            out.push((text("node_type"), text("label")));
+            for child in n["children"].as_array().into_iter().flatten() {
+                collect(child, out);
+            }
+        }
+        let nodes = |src: &str| {
+            let value: serde_json::Value = serde_json::from_str(&process_impl(src)).unwrap();
+            assert!(value.get("error").is_none(), "{value}");
+            let mut out = Vec::new();
+            collect(&value, &mut out);
+            out
+        };
+        let errors = |src: &str| nodes(src).iter().filter(|n| n.0 == "ERROR").count();
+        let source = "fun first(a: Int): Int {\n    return a\n}\nclass Box(val n: Int) : Base() {\n    fun middle(a: Int) = if (a > 0) a + 1 else \"x ${a.b}\"\n}\nfun last() {\n    listOf(1).map { it * 2 }\n}\n";
+        assert_eq!(errors(source), 0);
+
+        let broken = nodes(&source.replace("a + 1", "a + ) 1"));
+        assert!(broken.iter().any(|n| n.0 == "ERROR"), "{broken:?}");
+        for name in ["first", "last"] {
+            assert!(broken.iter().any(|n| n.1 == name), "{name}: {broken:?}");
+        }
+
+        // Wherever the grammar fails, also in a part that the tree does not keep as it is.
+        for (at, _) in source.char_indices() {
+            for text in [
+                source[..at].to_string(),
+                format!("{} ) {}", &source[..at], &source[at..]),
+                format!("{} = {}", &source[..at], &source[at..]),
+            ] {
+                let mut parser = tree_sitter::Parser::new();
+                parser
+                    .set_language(&tree_sitter_kotlin::LANGUAGE.into())
+                    .unwrap();
+                if parser.parse(&text, None).unwrap().root_node().has_error() {
+                    assert!(errors(&text) > 0, "{text}");
+                }
+            }
+        }
     }
 
     /// The host reads 128 levels of JSON.

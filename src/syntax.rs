@@ -78,30 +78,6 @@ impl Syntax<'_> {
         }
         out
     }
-
-    /// Where the grammar first failed to read the source, in words that quote nothing from it.
-    pub fn error(&self, language: &str, root: Node<'_>) -> Option<String> {
-        if !root.has_error() {
-            return None;
-        }
-        let mut node = root;
-        while !node.is_error() && !node.is_missing() {
-            let mut cursor = node.walk();
-            let Some(next) = node
-                .children(&mut cursor)
-                .find(|child| child.has_error() || child.is_missing())
-            else {
-                break;
-            };
-            node = next;
-        }
-        let at = node.start_position();
-        Some(format!(
-            "{language} syntax not understood at line {}, column {}",
-            at.row + 1,
-            at.column + 1
-        ))
-    }
 }
 
 /// Write `token` after `out`, with a space only where the reader or the language needs one.
@@ -133,6 +109,47 @@ pub fn over(kind: &str, label: impl Into<String>, from: Node<'_>, to: Node<'_>) 
 
 pub fn leaf(kind: &str, label: impl Into<String>, node: Node<'_>) -> CstNode {
     over(kind, label, node, node)
+}
+
+/// Put an `ERROR` leaf in `out` for every place that the grammar could not read and that has none.
+/// The engine never calls a file equivalent that has one, and reviews what is outside of them. A
+/// projection that leaves one out would make the review claim that it has seen all of the file.
+pub fn mark_errors(root: Node<'_>, out: &mut CstNode) {
+    if !root.has_error() {
+        return;
+    }
+    let place = |n: &CstNode| (n.start_line, n.start_col, n.end_line, n.end_col);
+    let marked: std::collections::HashSet<_> = out
+        .walk()
+        .filter(|n| n.node_type == "ERROR")
+        .map(place)
+        .collect();
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        // A missing token without a name is in no node: the node around it is what is known.
+        let hides_an_error = || {
+            let mut below = node.walk();
+            node.has_error()
+                && !node
+                    .children(&mut below)
+                    .any(|child| child.has_error() || child.is_missing())
+        };
+        if (node != root && (node.is_error() || node.is_missing())) || hides_an_error() {
+            let error = leaf("ERROR", "ERROR", node);
+            if !marked.contains(&place(&error)) {
+                out.children.push(error);
+            }
+        }
+        if node.has_error() && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
+    }
 }
 
 /// Let `outer` reach as far as `inner`.

@@ -3,7 +3,7 @@
 //! Every word and operator of the source must end up in a label, in a node kind, or outside every
 //! node: the engine compares the text that no node covers.
 
-use crate::syntax::{append, extend, leaf, over, Syntax, MAX_NODE_DEPTH};
+use crate::syntax::{append, extend, leaf, mark_errors, over, Syntax, MAX_NODE_DEPTH};
 use intentumdiff_plugin_sdk::cst::CstNode;
 use tree_sitter::Node;
 
@@ -88,6 +88,7 @@ const IMPLIED: &[&str] = &[
 
 /// Statements that are not an expression with a statement around it.
 const STATEMENT_KINDS: &[&str] = &[
+    "ERROR",
     "annotated_expression",
     "anonymous_initializer",
     "class_declaration",
@@ -108,9 +109,8 @@ const STATEMENT_KINDS: &[&str] = &[
     "while_statement",
 ];
 
-/// The projected tree, or why the source could not be read. Part of a tree would hide the edits in
-/// the part that was not read.
-pub fn project(root: Node<'_>, source: &str) -> Result<CstNode, String> {
+/// The projected tree. What the grammar could not read is in `ERROR` nodes.
+pub fn project(root: Node<'_>, source: &str) -> CstNode {
     let projection = Projection {
         syntax: Syntax {
             source,
@@ -118,16 +118,19 @@ pub fn project(root: Node<'_>, source: &str) -> Result<CstNode, String> {
             atoms: ATOMS,
         },
     };
-    if let Some(error) = projection.syntax.error("Kotlin", root) {
-        return Err(error);
-    }
-    let mut out = over("source_file", "source_file", root, root);
+    let kind = if root.is_error() {
+        "ERROR"
+    } else {
+        "source_file"
+    };
+    let mut out = over(kind, kind, root, root);
     // The root spans the whole source, also the blank lines and comments around the code.
     (out.start_line, out.start_col) = (0, 0);
     out.end_line = source.matches('\n').count() as u32;
     out.end_col = source.rsplit('\n').next().map_or(0, str::len) as u32;
     projection.statements(root, 1, &mut out.children);
-    Ok(out)
+    mark_errors(root, &mut out);
+    out
 }
 
 struct Projection<'a> {
@@ -300,7 +303,8 @@ impl Projection<'_> {
         }
     }
 
-    /// The type of a variable, in the node that the engine names it with.
+    /// The type of a variable or the return type of a function, in the node that the engine names
+    /// it with.
     fn annotated_type(&self, node: Node<'_>, depth: usize, out: &mut Vec<CstNode>) {
         let mut annotation = leaf("type_annotation", self.compact(node), node);
         self.node(node, depth + 1, &mut annotation.children);
@@ -507,6 +511,15 @@ impl Projection<'_> {
         if TRIVIA.contains(&kind) {
             return;
         }
+        if node.is_error() {
+            // The engine keeps what was read whole in it, such as a function.
+            let mut error = leaf("ERROR", "ERROR", node);
+            if depth < MAX_NODE_DEPTH {
+                self.statements(node, depth + 1, &mut error.children);
+            }
+            out.push(error);
+            return;
+        }
         if depth >= MAX_NODE_DEPTH && node.child_count() > 0 {
             out.push(leaf(kind, self.compact(node), node));
             return;
@@ -522,7 +535,7 @@ impl Projection<'_> {
         match kind {
             "package_header" | "import_header" => {
                 let mut header = leaf(kind, self.path(node), node);
-                for modifiers in self.child(node, "modifiers") {
+                if let Some(modifiers) = self.child(node, "modifiers") {
                     self.modifiers(modifiers, depth + 1, &mut header.children);
                 }
                 out.push(header);
@@ -541,6 +554,20 @@ impl Projection<'_> {
             "function_value_parameters" => self.parameters(node, depth, out),
             "property_declaration" => self.property(node, depth, out),
             "call_expression" => self.call(node, depth, out),
+            "function_declaration" | "anonymous_function" => {
+                let (kind, label) = self.simple(node);
+                let mut function = leaf(kind, label, node);
+                let mut parameters = false;
+                for child in self.children(node) {
+                    parameters |= child.kind() == "function_value_parameters";
+                    if parameters && TYPE_KINDS.contains(&child.kind()) {
+                        self.annotated_type(child, depth + 1, &mut function.children);
+                    } else {
+                        self.each(&[child], depth + 1, &mut function.children);
+                    }
+                }
+                out.push(function);
+            }
             "string_literal" => self.string(node, depth, out),
             "variable_declaration" | "multi_variable_declaration" => self.binder(node, depth, out),
             "directly_assignable_expression" | "navigation_expression" | "indexing_expression" => {
