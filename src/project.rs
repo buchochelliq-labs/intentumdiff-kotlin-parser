@@ -28,6 +28,7 @@ const BINARY_KINDS: &[&str] = &[
 ];
 
 const TYPE_KINDS: &[&str] = &[
+    "dynamic",
     "function_type",
     "not_nullable_type",
     "nullable_type",
@@ -137,6 +138,11 @@ struct Projection<'a> {
     syntax: Syntax<'a>,
 }
 
+/// The grammar gives the type `dynamic` no name, although it is one of the types.
+fn is_part(node: &Node<'_>) -> bool {
+    node.is_named() || node.kind() == "dynamic"
+}
+
 impl Projection<'_> {
     fn children<'t>(&self, node: Node<'t>) -> Vec<Node<'t>> {
         self.syntax.children(node)
@@ -147,7 +153,7 @@ impl Projection<'_> {
     }
 
     fn child<'t>(&self, node: Node<'t>, kind: &str) -> Option<Node<'t>> {
-        self.children(node).into_iter().find(|c| c.kind() == kind)
+        self.syntax.child(node, kind)
     }
 
     fn has_token(&self, node: Node<'_>, token: &str) -> bool {
@@ -156,12 +162,13 @@ impl Projection<'_> {
 
     /// Whether an unnamed token says no more than the node it is in.
     fn is_implied(&self, token: Node<'_>) -> bool {
-        let parent = token.parent().map_or("", |parent| parent.kind());
+        // Lazy: finding a parent walks down from the root.
+        let parent = || token.parent().map_or("", |parent| parent.kind());
         match token.kind() {
-            "in" => parent == "for_statement",
-            "else" => parent == "if_expression",
-            "val" => parent == "when_subject",
-            "fun" => parent != "class_declaration",
+            "in" => parent() == "for_statement",
+            "else" => parent() == "if_expression",
+            "val" => parent() == "when_subject",
+            "fun" => parent() != "class_declaration",
             kind => IMPLIED.contains(&kind),
         }
     }
@@ -180,7 +187,7 @@ impl Projection<'_> {
                 out.push(leaf("modifiers", "fun", child));
                 continue;
             }
-            if !child.is_named() && !self.is_implied(child) {
+            if !is_part(&child) && !self.is_implied(child) {
                 let text = self.syntax.text(child);
                 operator = Some(match operator.take() {
                     None => (child, child, text.to_string()),
@@ -191,7 +198,7 @@ impl Projection<'_> {
             if let Some((from, to, text)) = operator.take() {
                 out.push(over("operator", text, from, to));
             }
-            if child.is_named() {
+            if is_part(&child) {
                 self.node(child, depth, out);
             }
         }
@@ -288,13 +295,13 @@ impl Projection<'_> {
     fn binder(&self, node: Node<'_>, depth: usize, out: &mut Vec<CstNode>) {
         if node.kind() == "multi_variable_declaration" {
             let mut names = leaf("tuple_pattern", self.compact(node), node);
-            for child in self.children(node).into_iter().filter(|c| c.is_named()) {
+            for child in self.children(node).into_iter().filter(is_part) {
                 self.binder(child, depth + 1, &mut names.children);
             }
             out.push(names);
             return;
         }
-        for child in self.children(node).into_iter().filter(|c| c.is_named()) {
+        for child in self.children(node).into_iter().filter(is_part) {
             if TYPE_KINDS.contains(&child.kind()) {
                 self.annotated_type(child, depth, out);
             } else {
@@ -316,7 +323,7 @@ impl Projection<'_> {
     fn parameters(&self, node: Node<'_>, depth: usize, out: &mut Vec<CstNode>) {
         let mut list = leaf("formal_parameters", "formal_parameters", node);
         let mut modifiers: Option<Node<'_>> = None;
-        for child in self.children(node).into_iter().filter(|c| c.is_named()) {
+        for child in self.children(node).into_iter().filter(is_part) {
             match child.kind() {
                 "parameter_modifiers" => modifiers = Some(child),
                 "parameter" => {
@@ -405,7 +412,7 @@ impl Projection<'_> {
                     name = Some(self.compact(part));
                     self.node(part, depth, out);
                 }
-                _ if part.is_named() => self.node(part, depth, out),
+                _ if is_part(&part) => self.node(part, depth, out),
                 _ => out.push(leaf("operator", self.syntax.text(part), part)),
             }
         }
@@ -491,7 +498,7 @@ impl Projection<'_> {
 
     fn path(&self, node: Node<'_>) -> String {
         let mut path = String::new();
-        for part in self.children(node).into_iter().filter(|c| c.is_named()) {
+        for part in self.children(node).into_iter().filter(is_part) {
             match part.kind() {
                 // The grammar gives the dots of an import no node.
                 "identifier" => path.push_str(&self.syntax.tokens(part).concat()),
@@ -521,7 +528,7 @@ impl Projection<'_> {
             return;
         }
         if depth >= MAX_NODE_DEPTH && node.child_count() > 0 {
-            out.push(leaf(kind, self.compact(node), node));
+            out.push(leaf(kind, self.syntax.apart(node), node));
             return;
         }
         if TRANSPARENT.contains(&kind) {
@@ -602,7 +609,7 @@ impl Projection<'_> {
             }
             "lambda_literal" => {
                 let mut lambda = leaf(kind, kind, node);
-                for child in self.children(node).into_iter().filter(|c| c.is_named()) {
+                for child in self.children(node).into_iter().filter(is_part) {
                     if child.kind() == "statements" {
                         self.statements(child, depth + 1, &mut lambda.children);
                     } else {
@@ -639,7 +646,7 @@ impl Projection<'_> {
 
     /// The members of a class.
     fn members(&self, node: Node<'_>, depth: usize, out: &mut Vec<CstNode>) {
-        for child in self.children(node).into_iter().filter(|c| c.is_named()) {
+        for child in self.children(node).into_iter().filter(is_part) {
             let accessor = matches!(child.kind(), "getter" | "setter");
             match out
                 .last_mut()
@@ -714,7 +721,7 @@ impl Projection<'_> {
     fn type_node(&self, node: Node<'_>, depth: usize, out: &mut Vec<CstNode>) {
         let label = self.compact(node);
         let arguments = self.child(node, "type_arguments");
-        if node.kind() == "user_type" && arguments.is_none() {
+        if matches!(node.kind(), "user_type" | "dynamic") && arguments.is_none() {
             out.push(leaf("type_identifier", label, node));
             return;
         }
@@ -726,7 +733,7 @@ impl Projection<'_> {
         for child in self.children(node) {
             match child.kind() {
                 "quest" => {}
-                _ if child.is_named() => self.node(child, depth + 1, &mut typed.children),
+                _ if is_part(&child) => self.node(child, depth + 1, &mut typed.children),
                 _ => {}
             }
         }

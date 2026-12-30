@@ -77,7 +77,11 @@ fn process_impl(source: &str) -> String {
         &|node| node.text_or_empty().to_string(),
         &HashOptions::IDENTITY,
     );
-    match tree.map(|tree| serde_json::to_string(&tree)) {
+    let json = tree.as_ref().map(serde_json::to_string);
+    // An instance reads one or two files and is then dropped by the host. Freeing the trees piece by
+    // piece before that costs fuel and gives nothing back.
+    std::mem::forget((root, memo, tree));
+    match json {
         Some(Ok(json)) => json,
         Some(Err(error)) => error_envelope(&format!("Serialisation error: {error}")),
         None => error_envelope("Empty semantic tree"),
@@ -621,6 +625,28 @@ mod tests {
         ] {
             assert_eq!(payload(old), payload(new), "{old:?} and {new:?}");
         }
+    }
+
+    /// What is too deep is one label. It must not run two operators together.
+    #[test]
+    fn a_cut_tree_keeps_its_operators_apart() {
+        let nested = |inner: &str| format!("val x = {}{inner}{}\n", "(".repeat(70), ")".repeat(70));
+        differ(&nested("a + ++b"), &nested("a++ + b"));
+        differ("val x: A = y as B<c>\n", "val x: A = y as B<d>\n");
+    }
+
+    /// The grammar gives the type `dynamic` no name.
+    #[test]
+    fn the_type_dynamic_is_a_type() {
+        differ("val a: dynamic = 1\n", "val a = 1\n");
+        differ("val a = { b: dynamic -> c }\n", "val a = { b -> c }\n");
+        differ("for (a: dynamic in b) {}\n", "for (a in b) {}\n");
+        differ("val a: (B) -> dynamic = c\n", "val a: (B) -> D = c\n");
+        let f = payload("fun f(): dynamic = 1\n");
+        assert!(
+            f.contains(&("type_annotation".into(), "dynamic".into())),
+            "{f:?}"
+        );
     }
 
     /// The engine reviews what is outside of the `ERROR` nodes, and never calls such a file equivalent.
